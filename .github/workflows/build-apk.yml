@@ -1,38 +1,43 @@
-name: Build BolSetu Android APK
+name: Build echoSignal Android app
 
+# Every push to main builds echoSignal: a test APK, and a signed Play Store bundle when the
+# upload key secrets are set (see PUBLISHING.md).
 on:
   push:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
 env:
-  APP_NAME: BolSetu
-  APP_ID: com.bolsetu.app
+  EDITION: public
+  APP_NAME: echoSignal
+  APP_ID: com.abhijeet.echosignal
+  ART: echoSignal
+  HAS_UPLOAD_KEY: ${{ secrets.UPLOAD_KEY != '' || (secrets.KEYSTORE_BASE64 != '' && secrets.KEYSTORE_PASSWORD != '') }}
   TTS_RATE: "-8%"
 
 jobs:
   build-android-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22 (Capacitor 8)
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
-      - name: Set up JDK 17 (Capacitor 6 / SDK 34)
+      - name: Set up JDK 21 (Capacitor 8 / Android 16, API 36)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
-      - name: Set up Pre-Cached Gradle 8.7
+      - name: Set up Gradle caching
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
 
       - name: Set up Python (for voice generation)
         uses: actions/setup-python@v5
@@ -47,6 +52,12 @@ jobs:
           test -f www/index.html || { echo "index.html not found (put it in www/ or the repo root)"; exit 1; }
           # real human recordings committed under audio/<language>-<m|f>/ are used as-is
           if [ -d audio ]; then cp -rn audio/. www/audio/ 2>/dev/null || true; fi
+          # public edition: no built-in family names, setup screen and safety notice on first run
+          if [ "$EDITION" = "public" ]; then
+            sed -i "s/const EDITION='family';/const EDITION='public';/; s#<title>[^<]*</title>#<title>echoSignal</title>#" www/index.html
+            grep -q "const EDITION='public';" www/index.html || { echo "could not switch to the public edition"; exit 1; }
+          fi
+          echo "Edition: $EDITION ($APP_NAME, $APP_ID)"
 
       - name: Add typefaces (Marathi, Hindi and Latin)
         continue-on-error: true
@@ -69,9 +80,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: www/audio
-          key: bolsetu-audio-v1-${{ github.run_id }}
+          # separate caches: clips made with the licensed Azure service never mix with the free test-tool clips
+          # the public edition keeps its own cache, so it never picks up family-only clips
+          key: audio-public-${{ secrets.AZURE_SPEECH_KEY != '' && 'azure' || 'edge' }}-v1-${{ github.run_id }}
           restore-keys: |
-            bolsetu-audio-v1-
+            audio-public-${{ secrets.AZURE_SPEECH_KEY != '' && 'azure' || 'edge' }}-v1-
 
       - name: Generate voice clips for every language (audio/<language>-<m|f>/<id>.mp3)
         continue-on-error: true
@@ -81,6 +94,11 @@ jobs:
           AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
           AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
         run: |
+          # the public app only ships clips from the licensed Azure service; without it the phone's own voice is used
+          if [ "$EDITION" = "public" ] && [ -z "$AZURE_SPEECH_KEY" ]; then
+            echo "Public edition without AZURE_SPEECH_KEY: no voice clips made, the app uses the phone's own voice"
+            exit 0
+          fi
           pip install --quiet edge-tts
           cat > /tmp/extract.js <<'EOF'
           const fs = require('fs');
@@ -94,6 +112,12 @@ jobs:
             fs.writeFileSync('/tmp/phrases-' + lang + '-' + g + '.tsv', list.map(p => p.id + '\t' + p.text.replace(/\s+/g, ' ')).join('\n') + '\n');
             sets.push(lang + '-' + g); console.log(lang + '-' + g, list.length, 'phrases');
           }
+          // chants from www/bhajans.js: one spoken clip each (stage 4), in every language's voice folder
+          try {
+            const w = {}; new Function('window', fs.readFileSync('www/bhajans.js', 'utf8'))(w);
+            for (const set of sets) fs.appendFileSync('/tmp/phrases-' + set + '.tsv', (w.BHAJANS || []).map(b => 'bh_' + b.id + '\t' + b.speak).join('\n') + '\n');
+            console.log('chants', (w.BHAJANS || []).length);
+          } catch (e) { console.log('no chants file', e.message); }
           fs.writeFileSync('/tmp/sets.txt', sets.join('\n') + '\n');
           EOF
           node /tmp/extract.js
@@ -136,11 +160,12 @@ jobs:
           done < /tmp/sets.txt
           du -sh www/audio
 
-      - name: Initialize Capacitor 6 and TTS Plugin v5
+      - name: Initialize Capacitor 8 (targets Android 16, API 36) and the speech plugin
         run: |
           npm init -y
-          npm install @capacitor/core@6.1.2 @capacitor/cli@6.1.2 @capacitor/android@6.1.2 @capacitor-community/text-to-speech@5.0.0
-          printf '{"appId":"%s","appName":"%s","webDir":"www"}\n' "$APP_ID" "$APP_NAME" > capacitor.config.json
+          npm install @capacitor/core@^8.3.2 @capacitor/cli@^8.3.2 @capacitor/android@^8.3.2 @capacitor-community/text-to-speech@^8.0.0 @capacitor/app@^8.0.0
+          # insetsHandling "css": Capacitor passes the status-bar / gesture-bar sizes to the page as --safe-area-inset-* variables
+          printf '{"appId":"%s","appName":"%s","webDir":"www","plugins":{"SystemBars":{"insetsHandling":"css","style":"LIGHT"}}}\n' "$APP_ID" "$APP_NAME" > capacitor.config.json
           npx cap add android
           npx cap sync android
 
@@ -148,25 +173,93 @@ jobs:
         run: |
           M=android/app/src/main/AndroidManifest.xml
           # microphone: record family voice + voice meter; camera: the practice mirror
-          # queries: needed by the text-to-speech plugin on Android 11+
-          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n    </queries>\n</manifest>#' "$M"
+          # queries: text-to-speech plugin, and the camera app for "Add a photo > Camera" (Android 11+ hides apps not listed here)
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE" />\n        </intent>\n        <intent>\n            <action android:name="android.media.action.IMAGE_CAPTURE" />\n        </intent>\n    </queries>\n</manifest>#' "$M"
           # keep the app upright
           sed -i '0,/android:name=".MainActivity"/s//android:name=".MainActivity" android:screenOrientation="portrait"/' "$M"
           cat "$M"
 
-      - name: Keep the same signing key between builds
+      - name: App icon
+        run: |
+          # icon files are made from branding/ (see branding/README); they replace Capacitor's default icon
+          if [ -d branding/res ]; then cp -r branding/res/. android/app/src/main/res/; fi
+          ls android/app/src/main/res/mipmap-xxxhdpi || true
+
+      - name: Version number (goes up by one with every build)
+        run: |
+          G=android/app/build.gradle
+          sed -i -E "s/versionCode[ =]+[0-9]+/versionCode = ${{ github.run_number }}/; s/versionName[ =]+\"[^\"]*\"/versionName = \"1.0.${{ github.run_number }}\"/" $G
+          grep -nE "versionCode|versionName|targetSdk|minSdk" $G android/variables.gradle || true
+
+      - name: Keep the same test signing key between builds
         uses: actions/cache@v4
         with:
           path: ~/.android/debug.keystore
-          key: bolsetu-debug-keystore-v1
+          key: echosignal-debug-keystore-v1
 
-      - name: Build Debug APK Using Pre-Installed Gradle
+      - name: Build the test APK (for installing directly on a phone)
+        working-directory: ./android
+        # Maven Central sometimes answers "429 Too Many Requests"; wait and try again (downloaded files are kept between tries)
+        run: |
+          for n in 1 2 3 4; do
+            ./gradlew assembleDebug --no-daemon && exit 0
+            echo "Build attempt $n failed, retrying in $((n*45)) seconds"; sleep $((n*45))
+          done
+          exit 1
+
+      - name: Build the signed Play Store bundle (AAB)
+        # Needs the upload key as repository secrets, either:
+        #  - KEYSTORE_BASE64 and KEYSTORE_PASSWORD (the same two secrets Time Pulse uses: the text of
+        #    KEYSTORE_BASE64.txt and password.txt from its "upload-key-KEEP-PRIVATE" download), or
+        #  - UPLOAD_KEY: line 1 = password, the rest = the upload keystore in base64.
+        # Key alias "upload"; the key and the keystore share one password.
+        env:
+          UPLOAD_KEY: ${{ secrets.UPLOAD_KEY }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        if: env.HAS_UPLOAD_KEY == 'true'
         working-directory: ./android
         run: |
-          gradle assembleDebug --no-daemon --stacktrace
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            # password.txt holds "KEYSTORE_PASSWORD=..."; accept it with or without that prefix
+            KP=$(printf '%s' "$KEYSTORE_PASSWORD" | head -n1 | tr -d '\r\n ')
+            KP=${KP#KEYSTORE_PASSWORD=}
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > /tmp/upload.jks
+          else
+            KP=$(printf '%s\n' "$UPLOAD_KEY" | head -n1 | tr -d '\r\n ')
+            printf '%s\n' "$UPLOAD_KEY" | tail -n +2 | tr -d '\r\n ' | base64 -d > /tmp/upload.jks
+          fi
+          echo "::add-mask::$KP"
+          ./gradlew bundleRelease --no-daemon --stacktrace \
+            -Pandroid.injected.signing.store.file=/tmp/upload.jks \
+            -Pandroid.injected.signing.store.password="$KP" \
+            -Pandroid.injected.signing.key.alias=upload \
+            -Pandroid.injected.signing.key.password="$KP"
+          rm -f /tmp/upload.jks
+          ls -la app/build/outputs/bundle/release/
 
-      - name: Upload Compiled APK for Download
+      - name: Upload the test APK
         uses: actions/upload-artifact@v4
         with:
-          name: BolSetu-Android-APK
+          name: ${{ env.ART }}-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload the Play Store bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART }}-PlayStore-AAB
+          path: android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: ignore
+
+      - name: Save the Play Store bundle to the app-builds branch
+        # the bundle is the same app anyone can install; keeping it on a branch makes it easy to fetch for upload
+        if: env.HAS_UPLOAD_KEY == 'true'
+        run: |
+          OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"
+          cp android/app/build/outputs/bundle/release/app-release.aab "$OUT/echoSignal-run-${{ github.run_number }}.aab"
+          cd "$OUT"
+          git init -q -b app-builds
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add . && git commit -q -m "echoSignal bundle from build run ${{ github.run_number }}"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}" app-builds
