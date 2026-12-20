@@ -49,4 +49,4 @@ and in the [README](README.md).
 ## Changes and contact
 
 If this policy changes, the new version will be posted at this address with a new date.
-Questions: **[add your contact email here before publishing]**
+Questions: abhijeet.kapse23@gmail.com

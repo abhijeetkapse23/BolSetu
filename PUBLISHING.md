@@ -19,7 +19,7 @@ safety notice before first use.
    `base64 -w0 upload.jks`. Use the same password for the key and the keystore.
 3. **Optional, for recorded voices:** secrets `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`
    (Azure Speech has a free tier). Without them the app uses the phone's own voice.
-4. **Contact email:** fill in the line at the end of [PRIVACY.md](PRIVACY.md).
+4. **Contact email:** done (in PRIVACY.md and the Play listing).
 
 ## 2. Build
 
